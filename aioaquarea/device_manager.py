@@ -55,14 +55,13 @@ class DeviceManager:
         self._logger = logger
         self._groups = None
         self._devices: list[DeviceInfo] | None = None
-        self._unknown_devices: list[DeviceInfo] = []
         self._device_indexer = {}
 
     async def get_devices(self) -> list[DeviceInfo]:
         """Get list of devices and its configuration, without status."""
         if self._devices is None:
-            self._devices = []
-            self._unknown_devices = []
+            # Kept only once complete: a failed or empty read is repeated.
+            devices: list[DeviceInfo] = []
             # Assuming self._client.request can be called directly or passed through
             # and BASE_PATH_ACC is accessible.
             # This part needs to be carefully integrated with the actual Client class.
@@ -155,8 +154,11 @@ class DeviceManager:
                                 "get_devices: Device %s has_tank: %s", device_id, has_tank
                             )
                             self._device_indexer[device_id] = device_id
-                            self._devices.append(device_info)
-        return self._devices + self._unknown_devices
+                            devices.append(device_info)
+            if not devices:
+                return []
+            self._devices = devices
+        return list(self._devices)
 
     async def get_device_status(self, device_info: DeviceInfo) -> DeviceStatus:
         """Retrieve the device status.
