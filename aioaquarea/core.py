@@ -17,6 +17,7 @@ from .auth import (
     PanasonicSettings,
     RefreshTokenRejected,
 )
+from .command_state import DeviceCommandState, command_state
 from .const import AQUAREA_SERVICE_BASE, AQUAREA_SERVICE_DEMO_BASE, AquareaEnvironment
 from .consumption_manager import AquareaConsumptionManager
 from .data import (
@@ -50,6 +51,9 @@ _LOGGER = logging.getLogger(__name__)
 # Panasonic email the user).
 LOGIN_COOLDOWN_INITIAL = 60.0
 LOGIN_COOLDOWN_MAX = 900.0
+# Upper bound for a whole login (seconds): a command can wait for one while it
+# holds its device.
+LOGIN_TIMEOUT = 60.0
 
 
 class AquareaClient:  # Renamed Client to AquareaClient
@@ -112,6 +116,11 @@ class AquareaClient:  # Renamed Client to AquareaClient
         self._login_failures = 0
         self._login_failure: Exception | None = None
         self._login_retry_at = 0.0  # time.monotonic() value
+        # When the current access token was issued (time.monotonic()), and the
+        # one still rejected after waiting for it (see decorators.auth_required).
+        self._token_issued_at: float | None = None
+        self._rejected_token: str | None = None
+        self._command_states: dict[str, DeviceCommandState] = {}
         self._environment = environment
         self._base_url = (
             AQUAREA_SERVICE_BASE
@@ -226,7 +235,8 @@ class AquareaClient:  # Renamed Client to AquareaClient
                 raise self._login_failure
 
             try:
-                await self._do_login()
+                async with asyncio.timeout(LOGIN_TIMEOUT):
+                    await self._do_login()
             except Exception as err:
                 self._login_failures += 1
                 cooldown = min(
@@ -278,6 +288,7 @@ class AquareaClient:  # Renamed Client to AquareaClient
 
     def _apply_login_result(self) -> None:
         self._last_login = dt.datetime.now()
+        self._token_issued_at = time.monotonic()
         self._api_client.access_token = self._settings.access_token
         self._api_client.token_expiration = dt.datetime.fromtimestamp(
             self._settings.expires_at, tz=dt.timezone.utc
@@ -336,10 +347,17 @@ class AquareaClient:  # Renamed Client to AquareaClient
 
     @auth_required
     async def get_device_status(self, device_info: DeviceInfo) -> DeviceStatus:
-        """Retrives device status."""
-        return await self._device_manager.get_device_status(device_info)
+        """Retrives device status.
 
-    @auth_required
+        For a short while after a command, values the cloud still reports from
+        before it are replaced by the commanded ones (see ``command_state``).
+        """
+        status = await self._device_manager.get_device_status(device_info)
+        command_state(self, device_info.device_id).observe(status)
+        return status
+
+    # Not @auth_required: the calls it makes are, and a second level would
+    # log in and wait a second time.
     async def get_device(
         self,
         device_info: DeviceInfo | None = None,

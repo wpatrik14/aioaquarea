@@ -575,9 +575,14 @@ class Tank(ABC):
         """The target temperature of the tank"""
         return self._status.heat_set
 
+    def command_unconfirmed(self, field: str) -> bool:
+        """Whether a failed command may have changed ``field`` all the same."""
+        return False
+
     async def set_target_temperature(self, value: int):
         """Sets the target temperature of the tank if supported"""
-        if self.target_temperature != value and self.heat_min <= value <= self.heat_max:
+        changed = self.target_temperature != value or self.command_unconfirmed("heat_set")
+        if changed and self.heat_min <= value <= self.heat_max:
             await self.__set_target_temperature__(value)
 
     @abstractmethod
@@ -590,12 +595,16 @@ class Tank(ABC):
 
     async def turn_off(self) -> None:
         """Turn off the tank"""
-        if self.operation_status == OperationStatus.ON:
+        if self.operation_status == OperationStatus.ON or self.command_unconfirmed(
+            "operation_status"
+        ):
             await self.__set_operation_status__(OperationStatus.OFF)
 
     async def turn_on(self) -> None:
         """Turn on the tank"""
-        if self.operation_status == OperationStatus.OFF:
+        if self.operation_status == OperationStatus.OFF or self.command_unconfirmed(
+            "operation_status"
+        ):
             # Check if device has any active zones
             await self.__set_operation_status__(OperationStatus.ON)
 
@@ -681,6 +690,16 @@ class Device(ABC):
             )
             zones[zone_id] = DeviceZone(zone, zone_status)
         self._zones = zones
+
+    def command_unconfirmed(self, field: str, zone_id: int | None = None) -> bool:
+        """Whether a failed command may have changed ``field`` all the same.
+
+        ``field`` is a device value such as ``quiet_mode`` or
+        ``operation_status``, or a zone's ``operation_status`` with ``zone_id``.
+        The known value is the old one until a status read settles it, so do
+        not skip a command as "no change" while this is true.
+        """
+        return False
 
     @abstractmethod
     async def refresh_data(self) -> None:
@@ -923,7 +942,9 @@ class Device(ABC):
 
         # Nothing to do when the device already has this preset (None = no
         # preset, which is what the status reports as specialStatus 0).
-        if self.special_status == special_status:
+        if self.special_status == special_status and not self.command_unconfirmed(
+            "special_status"
+        ):
             return
 
         zones: list[ZoneTemperatureSetUpdate] = [
@@ -994,12 +1015,18 @@ class Device(ABC):
 
     async def turn_off(self) -> None:
         """Turn off the device"""
-        if self.operation_status == OperationStatus.ON or self.is_on_error:
+        if (
+            self.operation_status == OperationStatus.ON
+            or self.is_on_error
+            or self.command_unconfirmed("operation_status")
+        ):
             await self.__set_operation_status__(OperationStatus.OFF)
 
     async def turn_on(self) -> None:
         """Turn on the device"""
-        if self.operation_status == OperationStatus.OFF:
+        if self.operation_status == OperationStatus.OFF or self.command_unconfirmed(
+            "operation_status"
+        ):
             await self.__set_operation_status__(OperationStatus.ON)
 
     @abstractmethod

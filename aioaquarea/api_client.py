@@ -1,3 +1,4 @@
+import asyncio
 import datetime as dt
 import logging
 import urllib.parse
@@ -15,6 +16,10 @@ from .errors import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Upper bound for one API request (seconds). Commands run one at a time per
+# device, so a hanging one must not hold the others for aiohttp's 300 s default.
+REQUEST_TIMEOUT = 30.0
 
 
 class AquareaAPIClient:
@@ -86,8 +91,12 @@ class AquareaAPIClient:
         # The body is read inside the context manager so the connection is
         # released; callers can still use resp.json()/resp.text() afterwards
         # because aiohttp caches the body.
-        async with self._sess.request(method, url, **kwargs) as resp:
-            await resp.read()
+        # A shorter timeout of the session still applies; a caller that passes
+        # its own ``timeout`` for the request is not limited here.
+        limit = None if "timeout" in kwargs else REQUEST_TIMEOUT
+        async with asyncio.timeout(limit):
+            async with self._sess.request(method, url, **kwargs) as resp:
+                await resp.read()
 
         data = None
         if resp.content_type == "application/json":
@@ -123,10 +132,12 @@ class AquareaAPIClient:
             if not 200 <= resp.status < 300:
                 self._logger.debug("%s %s failed with status %s", method, urllib.parse.urlparse(url).path, resp.status)
                 if resp.status in (401, 403):
-                    raise AuthenticationError(
+                    error = AuthenticationError(
                         AuthenticationErrorCodes.TOKEN_EXPIRED,
                         f"Request rejected with status {resp.status}",
                     )
+                    error.http_status = resp.status
+                    raise error
                 raise ApiError(
                     f"HTTP_{resp.status}", f"Unexpected HTTP status {resp.status}"
                 )
