@@ -25,7 +25,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .data import DeviceStatus, ExtendedOperationMode
+from .data import DeviceStatus, ExtendedOperationMode, OperationStatus
 
 #: Seconds a commanded value outlives a status that still shows the old one.
 COMMAND_STATE_TTL = 60.0
@@ -89,6 +89,8 @@ class DeviceCommandState:
         self.status: DeviceStatus | None = None
         self._pending: dict[StateKey, _Pending] = {}
         self._unconfirmed: dict[StateKey, _Unconfirmed] = {}
+        #: What was on before the whole device was switched off.
+        self.on_before_off: list[StateKey] = []
 
     def unconfirmed(self, key: StateKey) -> bool:
         """Whether the unit may hold another value than the known one."""
@@ -122,6 +124,8 @@ class DeviceCommandState:
                 _write(status, key, pending.target)
             else:
                 del self._pending[key]
+        if status.operation_status == OperationStatus.ON:
+            self.on_before_off = []  # on again: nothing to restore later
         self.status = status
 
     def commit(self, key: StateKey, value: Any, statuses: Iterable[DeviceStatus]) -> None:
@@ -153,6 +157,21 @@ class DeviceCommandState:
             # From now on a read of the attempted value is believed.
             pending.stale = [old for old in pending.stale if not _same(key, old, value)]
         self._unconfirmed[key] = _Unconfirmed(value, before, time.monotonic() + COMMAND_STATE_TTL)
+
+    def assume(self, key: StateKey, value: Any, statuses: Iterable[DeviceStatus]) -> None:
+        """Set ``key`` to what a command is expected, but not known, to have caused.
+
+        Any status read wins over it, and until one settles it no command is
+        skipped as "no change".
+        """
+        statuses = list(statuses)
+        before = [old for old in _known(statuses, key) if not _same(key, old, value)]
+        if not before:
+            return
+        self._pending.pop(key, None)
+        self._unconfirmed[key] = _Unconfirmed(value, before, time.monotonic() + COMMAND_STATE_TTL)
+        for status in statuses:
+            _write(status, key, value)
 
 
 def command_state(client: Any, device_id: str) -> DeviceCommandState:

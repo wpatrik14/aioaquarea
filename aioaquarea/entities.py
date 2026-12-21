@@ -96,6 +96,9 @@ class TankImpl(Tank):
                 OperationStatus.ON if any_on else OperationStatus.OFF
             ),
         }
+        # The tank is now set explicitly: a later turn_on leaves it to this.
+        state = self._device._state
+        state.on_before_off = [key for key in state.on_before_off if key[0] != "tank"]
         async with self._device._sending(changes):
             await self._client.post_device_tank_operation_status(
                 self._device.device_id, status, zones_status
@@ -307,8 +310,40 @@ class DeviceImpl(Device):
             await super().turn_on()
 
     async def __set_operation_status__(self, status: OperationStatus) -> None:
-        async with self._sending({("device", "operation_status"): status}):
-            await self._client.post_device_operation_status(self.long_id, status)
+        state = self._state
+        parts: list[StateKey] = [
+            ("zone", zone.zone_id, "operation_status") for zone in self._status.zones
+        ]
+        if self._status.tank_status:
+            parts.append(("tank", "operation_status"))
+        changes: dict[StateKey, Any] = {("device", "operation_status"): status}
+        if status == OperationStatus.OFF:
+            # Off means every zone and the tank.
+            changes.update(dict.fromkeys(parts, OperationStatus.OFF))
+            was_on = [
+                ("zone", zone.zone_id, "operation_status")
+                for zone in self._status.zones
+                if zone.operation_status == OperationStatus.ON
+            ]
+            if any(t.operation_status == OperationStatus.ON for t in self._status.tank_status):
+                was_on.append(("tank", "operation_status"))
+            async with self._sending(changes):
+                await self._client.post_device_operation_status(self.long_id, status)
+            state.on_before_off = list(dict.fromkeys(state.on_before_off + was_on))
+            return
+
+        # Back on: expect what was on before this client switched it all off.
+        restored = list(state.on_before_off)
+        try:
+            async with self._sending(changes):
+                await self._client.post_device_operation_status(self.long_id, status)
+        except BaseException:
+            for key in restored:
+                state.mark(key, OperationStatus.ON, self._known_statuses())
+            raise
+        state.on_before_off = []
+        for key in restored:
+            state.assume(key, OperationStatus.ON, self._known_statuses())
 
     async def set_mode(
         self, mode: UpdateOperationMode, zone_id: int | None = None
@@ -397,6 +432,7 @@ class DeviceImpl(Device):
                 if self.mode == ExtendedOperationMode.COOL
                 else ExtendedOperationMode.AUTO_HEAT
             )
+        self._state.on_before_off = []
         async with self._sending(changes):
             await self._client.post_device_operation_update(
                 self.long_id,
