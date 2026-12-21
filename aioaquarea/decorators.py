@@ -63,7 +63,7 @@ def auth_required(fn):
         delays = iter(FRESH_TOKEN_RETRY_DELAYS)
         logged_in_again = False
         while True:
-            token = client._api_client.access_token
+            token = client._api_client.access_token if retry_login else None
             try:
                 return await fn(client, *args, **kwargs)
             except (
