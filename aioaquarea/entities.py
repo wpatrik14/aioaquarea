@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Optional
 
-from .command_state import StateKey, command_state
+from .command_state import DeviceCommandState, StateKey, command_state
 from .data import (
     Device,
     DeviceInfo,
@@ -64,6 +64,9 @@ class TankImpl(Tank):
                 self._status = self._device._status.tank_status[0]
             yield
 
+    def command_unconfirmed(self, field: str) -> bool:
+        return self._device._state.unconfirmed(("tank", field))
+
     async def set_target_temperature(self, value: int):
         async with self._command():
             await super().set_target_temperature(value)
@@ -77,27 +80,26 @@ class TankImpl(Tank):
             await super().turn_on()
 
     async def __set_target_temperature__(self, value: int) -> None:
-        await self._client.post_device_tank_temperature(self._device.device_id, value)
-        self._device._commit({("tank", "heat_set"): value})
+        async with self._device._sending({("tank", "heat_set"): value}):
+            await self._client.post_device_tank_temperature(self._device.device_id, value)
 
     async def __set_operation_status__(self, status: OperationStatus) -> None:
         # Get current zone statuses from the device
         zones_status = list(self._device.zones.values())
-        await self._client.post_device_tank_operation_status(
-            self._device.device_id, status, zones_status
-        )
         # The unit is on while any zone or the tank is on.
         any_on = status == OperationStatus.ON or any(
             zone.operation_status == OperationStatus.ON for zone in zones_status
         )
-        self._device._commit(
-            {
-                ("tank", "operation_status"): status,
-                ("device", "operation_status"): (
-                    OperationStatus.ON if any_on else OperationStatus.OFF
-                ),
-            }
-        )
+        changes: dict[StateKey, Any] = {
+            ("tank", "operation_status"): status,
+            ("device", "operation_status"): (
+                OperationStatus.ON if any_on else OperationStatus.OFF
+            ),
+        }
+        async with self._device._sending(changes):
+            await self._client.post_device_tank_operation_status(
+                self._device.device_id, status, zones_status
+            )
 
 
 class DeviceImpl(Device):
@@ -179,20 +181,44 @@ class DeviceImpl(Device):
         That is the newest status read by any ``Device`` object of the device,
         with what earlier commands changed (see ``command_state``).
         """
-        state = command_state(self._client, self.device_id)
+        state = self._state
         async with state.lock:
             if state.status is not None and state.status is not self._status:
                 self._adopt(state.status)
             yield
 
-    def _commit(self, changes: dict[StateKey, Any]) -> None:
-        """Apply what a command just sent to the known state."""
-        state = command_state(self._client, self.device_id)
+    @property
+    def _state(self) -> DeviceCommandState:
+        return command_state(self._client, self.device_id)
+
+    def _known_statuses(self) -> list[DeviceStatus]:
+        """This object's status and the newest one, if it is another."""
         statuses = [self._status]
-        if state.status is not None and state.status is not self._status:
-            statuses.append(state.status)
+        newest = self._state.status
+        if newest is not None and newest is not self._status:
+            statuses.append(newest)
+        return statuses
+
+    @contextlib.asynccontextmanager
+    async def _sending(self, changes: dict[StateKey, Any]) -> AsyncIterator[None]:
+        """Send a command: apply ``changes`` to the known state once accepted.
+
+        A command that fails may have reached the unit all the same, so its
+        changes are then unconfirmed (see ``command_state``).
+        """
+        state = self._state
+        try:
+            yield
+        except BaseException:  # a cancelled command may have been sent too
+            for key, value in changes.items():
+                state.mark(key, value, self._known_statuses())
+            raise
         for key, value in changes.items():
-            state.commit(key, value, statuses)
+            state.commit(key, value, self._known_statuses())
+
+    def command_unconfirmed(self, field: str, zone_id: int | None = None) -> bool:
+        key = ("device", field) if zone_id is None else ("zone", zone_id, field)
+        return self._state.unconfirmed(key)
 
     async def refresh_data(self) -> None:
         self._adopt(await self._client.get_device_status(self._info))
@@ -281,8 +307,8 @@ class DeviceImpl(Device):
             await super().turn_on()
 
     async def __set_operation_status__(self, status: OperationStatus) -> None:
-        await self._client.post_device_operation_status(self.long_id, status)
-        self._commit({("device", "operation_status"): status})
+        async with self._sending({("device", "operation_status"): status}):
+            await self._client.post_device_operation_status(self.long_id, status)
 
     async def set_mode(
         self, mode: UpdateOperationMode, zone_id: int | None = None
@@ -348,15 +374,6 @@ class DeviceImpl(Device):
                     )
                 )
 
-        await self._client.post_device_operation_update(
-            self.long_id,
-            effective_mode,
-            zones,
-            operation_status,
-            tank_operation_status,
-            zone_temperature_updates,
-        )
-
         changes: dict[StateKey, Any] = {
             ("device", "operation_status"): operation_status,
         }
@@ -380,7 +397,15 @@ class DeviceImpl(Device):
                 if self.mode == ExtendedOperationMode.COOL
                 else ExtendedOperationMode.AUTO_HEAT
             )
-        self._commit(changes)
+        async with self._sending(changes):
+            await self._client.post_device_operation_update(
+                self.long_id,
+                effective_mode,
+                zones,
+                operation_status,
+                tank_operation_status,
+                zone_temperature_updates,
+            )
 
     async def set_temperature(
         self, temperature: int, zone_id: int | None = None
@@ -406,23 +431,23 @@ class DeviceImpl(Device):
             _LOGGER.info(
                 f"Setting cool temperature for zone {zone_id} to {temperature}"
             )
-            await self._client.post_device_zone_cool_temperature(
-                self.long_id, zone_id, temperature
-            )
-            self._commit({("zone", zone_id, "cool_set"): temperature})
+            async with self._sending({("zone", zone_id, "cool_set"): temperature}):
+                await self._client.post_device_zone_cool_temperature(
+                    self.long_id, zone_id, temperature
+                )
         elif self.mode in [ExtendedOperationMode.AUTO_HEAT, ExtendedOperationMode.HEAT]:
             _LOGGER.info(
                 f"Setting heat temperature for zone {zone_id} to {temperature}"
             )
-            await self._client.post_device_zone_heat_temperature(
-                self.long_id, zone_id, temperature
-            )
-            self._commit({("zone", zone_id, "heat_set"): temperature})
+            async with self._sending({("zone", zone_id, "heat_set"): temperature}):
+                await self._client.post_device_zone_heat_temperature(
+                    self.long_id, zone_id, temperature
+                )
 
     async def set_quiet_mode(self, mode: QuietMode) -> None:
         async with self._command():
-            await self._client.post_device_set_quiet_mode(self.long_id, mode)
-            self._commit({("device", "quiet_mode"): mode})
+            async with self._sending({("device", "quiet_mode"): mode}):
+                await self._client.post_device_set_quiet_mode(self.long_id, mode)
 
     async def get_and_refresh_consumption(
         self, date: dt.datetime, consumption_type: ConsumptionType
@@ -482,8 +507,8 @@ class DeviceImpl(Device):
         :param force_dhw: Set the Force DHW mode if the device has a tank.
         """
         async with self._command():
-            await self._client.post_device_force_dhw(self.long_id, force_dhw)
-            self._commit({("device", "force_dhw"): force_dhw})
+            async with self._sending({("device", "force_dhw"): force_dhw}):
+                await self._client.post_device_force_dhw(self.long_id, force_dhw)
 
     async def set_force_heater(self, force_heater: ForceHeater) -> None:
         """Set the force heater configuration.
@@ -491,9 +516,11 @@ class DeviceImpl(Device):
         :param force_heater: The force heater mode.
         """
         async with self._command():
-            if self.force_heater is not force_heater:
-                await self._client.post_device_force_heater(self.long_id, force_heater)
-                self._commit({("device", "force_heater"): force_heater})
+            if self.force_heater is not force_heater or self.command_unconfirmed(
+                "force_heater"
+            ):
+                async with self._sending({("device", "force_heater"): force_heater}):
+                    await self._client.post_device_force_heater(self.long_id, force_heater)
 
     async def request_defrost(self) -> None:
         """Request defrost."""
@@ -506,11 +533,11 @@ class DeviceImpl(Device):
         :param holiday_timer: The holiday timer option
         """
         async with self._command():
-            if self.holiday_timer is not holiday_timer:
-                await self._client.post_device_holiday_timer(
-                    self.long_id, holiday_timer
-                )
-                self._commit({("device", "holiday_timer"): holiday_timer})
+            if self.holiday_timer is not holiday_timer or self.command_unconfirmed(
+                "holiday_timer"
+            ):
+                async with self._sending({("device", "holiday_timer"): holiday_timer}):
+                    await self._client.post_device_holiday_timer(self.long_id, holiday_timer)
 
     async def set_powerful_time(self, powerful_time: PowerfulTime) -> None:
         """Set the powerful time.
@@ -518,11 +545,13 @@ class DeviceImpl(Device):
         :param powerful_time: Time to enable powerful mode
         """
         async with self._command():
-            if self.powerful_time is not powerful_time:
-                await self._client.post_device_set_powerful_time(
-                    self.long_id, powerful_time
-                )
-                self._commit({("device", "powerful_time"): powerful_time})
+            if self.powerful_time is not powerful_time or self.command_unconfirmed(
+                "powerful_time"
+            ):
+                async with self._sending({("device", "powerful_time"): powerful_time}):
+                    await self._client.post_device_set_powerful_time(
+                        self.long_id, powerful_time
+                    )
 
     async def get_weekly_timer(self) -> WeeklyTimer:
         """Read the device's weekly schedule (read only)."""
@@ -541,13 +570,13 @@ class DeviceImpl(Device):
         :param special_status: Special status to set
         :param zones: Zones to set the special status for
         """
-        await self._client.post_device_set_special_status(
-            self.long_id, special_status, zones
-        )
         changes: dict[StateKey, Any] = {("device", "special_status"): special_status}
         for zone in zones:
             if zone.heat_set is not None:
                 changes[("zone", zone.zone_id, "heat_set")] = zone.heat_set
             if zone.cool_set is not None:
                 changes[("zone", zone.zone_id, "cool_set")] = zone.cool_set
-        self._commit(changes)
+        async with self._sending(changes):
+            await self._client.post_device_set_special_status(
+                self.long_id, special_status, zones
+            )
