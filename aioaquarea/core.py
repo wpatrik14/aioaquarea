@@ -17,6 +17,7 @@ from .auth import (
     PanasonicSettings,
     RefreshTokenRejected,
 )
+from .command_state import DeviceCommandState, command_state
 from .const import AQUAREA_SERVICE_BASE, AQUAREA_SERVICE_DEMO_BASE, AquareaEnvironment
 from .consumption_manager import AquareaConsumptionManager
 from .data import (
@@ -112,6 +113,7 @@ class AquareaClient:  # Renamed Client to AquareaClient
         self._login_failures = 0
         self._login_failure: Exception | None = None
         self._login_retry_at = 0.0  # time.monotonic() value
+        self._command_states: dict[str, DeviceCommandState] = {}
         self._environment = environment
         self._base_url = (
             AQUAREA_SERVICE_BASE
@@ -336,8 +338,14 @@ class AquareaClient:  # Renamed Client to AquareaClient
 
     @auth_required
     async def get_device_status(self, device_info: DeviceInfo) -> DeviceStatus:
-        """Retrives device status."""
-        return await self._device_manager.get_device_status(device_info)
+        """Retrives device status.
+
+        For a short while after a command, values the cloud still reports from
+        before it are replaced by the commanded ones (see ``command_state``).
+        """
+        status = await self._device_manager.get_device_status(device_info)
+        command_state(self, device_info.device_id).observe(status)
+        return status
 
     @auth_required
     async def get_device(

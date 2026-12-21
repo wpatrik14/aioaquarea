@@ -309,20 +309,23 @@ async def test_device_actions(logged_client, mocked):
     await dev.set_quiet_mode(QuietMode.OFF)
     await dev.set_force_dhw(ForceDHW.OFF)
     await dev.set_force_heater(ForceHeater.ON)
-    await dev.set_force_heater(ForceHeater.OFF)  # unchanged: no-op
+    await dev.set_force_heater(ForceHeater.OFF)  # a change back: sent
     await dev.request_defrost()
     await dev.set_holiday_timer(HolidayTimer.ON)
     await dev.set_powerful_time(PowerfulTime.ON_90MIN)
-    await dev.set_powerful_time(PowerfulTime.ON_30MIN)  # unchanged
+    await dev.set_powerful_time(PowerfulTime.ON_90MIN)  # unchanged: no-op
     await dev.tank.set_target_temperature(55)
     await dev.tank.turn_off()
     await dev.tank.turn_on()
     bodies = sent(mocked)
     assert {"gwid": LONG_ID, "operationStatus": 0} in [b.get("bodyParam") for b in bodies]
     assert any(b.get("bodyParam", {}).get("operationMode") == 3 for b in bodies)
-    assert any(b.get("bodyParam", {}).get("zoneStatus") == [{"zoneId": 1, "heatSet": 23}] for b in bodies)
+    # set_mode(COOL) came before, so the temperature is the cooling setpoint
+    assert any(b.get("bodyParam", {}).get("zoneStatus") == [{"zoneId": 1, "coolSet": 23}] for b in bodies)
     assert any(b.get("bodyParam", {}).get("forcedefrost") == 1 for b in bodies)
-    assert not any(b.get("bodyParam", {}).get("powerfulRequest") == 1 for b in bodies)
+    params = [b.get("bodyParam", {}) for b in bodies]
+    assert [p["forceHeater"] for p in params if "forceHeater" in p] == [1, 0]
+    assert [p["powerfulRequest"] for p in params if "powerfulRequest" in p] == [3]
 
 
 async def test_set_temperature_in_cool_mode(logged_client, mocked):
