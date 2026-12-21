@@ -123,10 +123,12 @@ class AquareaAPIClient:
             if not 200 <= resp.status < 300:
                 self._logger.debug("%s %s failed with status %s", method, urllib.parse.urlparse(url).path, resp.status)
                 if resp.status in (401, 403):
-                    raise AuthenticationError(
+                    error = AuthenticationError(
                         AuthenticationErrorCodes.TOKEN_EXPIRED,
                         f"Request rejected with status {resp.status}",
                     )
+                    error.http_status = resp.status
+                    raise error
                 raise ApiError(
                     f"HTTP_{resp.status}", f"Unexpected HTTP status {resp.status}"
                 )

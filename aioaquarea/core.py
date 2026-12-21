@@ -113,6 +113,10 @@ class AquareaClient:  # Renamed Client to AquareaClient
         self._login_failures = 0
         self._login_failure: Exception | None = None
         self._login_retry_at = 0.0  # time.monotonic() value
+        # When the current access token was issued (time.monotonic()), and the
+        # one still rejected after waiting for it (see decorators.auth_required).
+        self._token_issued_at: float | None = None
+        self._rejected_token: str | None = None
         self._command_states: dict[str, DeviceCommandState] = {}
         self._environment = environment
         self._base_url = (
@@ -280,6 +284,7 @@ class AquareaClient:  # Renamed Client to AquareaClient
 
     def _apply_login_result(self) -> None:
         self._last_login = dt.datetime.now()
+        self._token_issued_at = time.monotonic()
         self._api_client.access_token = self._settings.access_token
         self._api_client.token_expiration = dt.datetime.fromtimestamp(
             self._settings.expires_at, tz=dt.timezone.utc
@@ -347,7 +352,8 @@ class AquareaClient:  # Renamed Client to AquareaClient
         command_state(self, device_info.device_id).observe(status)
         return status
 
-    @auth_required
+    # Not @auth_required: the calls it makes are, and a second level would
+    # log in and wait a second time.
     async def get_device(
         self,
         device_info: DeviceInfo | None = None,

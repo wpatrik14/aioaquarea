@@ -156,6 +156,7 @@ async def test_defrost(logged_client, mocked):
 
 
 async def test_command_relogins_on_token_expiry(logged_client, mocked):
+    logged_client._token_issued_at -= 3600  # not a just issued token
     mocked.post(TRANSFER, payload={"message": [{"errorCode": "1", "errorMessage": "Token expires"}]})
     mock_refresh_flow(mocked)
     mocked.post(TRANSFER, payload={})
@@ -165,6 +166,7 @@ async def test_command_relogins_on_token_expiry(logged_client, mocked):
 
 
 async def test_command_http_401_triggers_relogin(logged_client, mocked):
+    logged_client._token_issued_at -= 3600  # not a just issued token
     mocked.post(TRANSFER, status=401, body="")
     mock_refresh_flow(mocked)
     mocked.post(TRANSFER, payload={})

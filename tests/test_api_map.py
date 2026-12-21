@@ -460,6 +460,7 @@ async def test_consumption_report_raise_on_error_non_object_body(logged_client, 
 async def test_403_logs_in_again_and_repeats_the_request_by_default(logged_client, mocked, monkeypatch):
     login = AsyncMock()
     monkeypatch.setattr(logged_client, "login", login)
+    logged_client._token_issued_at -= 3600  # not a just issued token
     mocked.post(TRANSFER, status=403, payload={})
     mocked.post(TRANSFER, payload=live("consumption_year"))
     report = await logged_client.get_device_consumption_report(LONG_ID, DateType.YEAR, "20260101")

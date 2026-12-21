@@ -40,6 +40,9 @@ class ApiError(ClientError):
 class AuthenticationError(ApiError):
     """Authentication error"""
 
+    #: The HTTP status, when the answer had no error body of its own.
+    http_status: int | None = None
+
     def __str__(self) -> str:
         return f"Authentication error: {self.error_code} - {self.error_message}"
 
