@@ -6,9 +6,11 @@ test changes it: the real cloud can lag behind a command it accepted.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import datetime as dt
 
+import aiohttp
 from aioresponses import CallbackResult
 
 from aioaquarea.const import BASE_PATH_ACC
@@ -43,16 +45,23 @@ class FakeCloud:
         self.commands: list[dict] = []  # bodyParam of every command, without gwid
         self.status_reads = 0
         self.other_requests = 0
-        #: answers ("expired", "blocked", "error") consumed by the next transfer requests
+        #: answers ("expired", "blocked", "error", "timeout", "disconnect", "hang")
+        #: consumed by the next transfer requests
         self.failures: list[str] = []
         self.tokens: list[str] = []  # bearer token of every transfer request
         mocked.post(TRANSFER, callback=self._transfer, repeat=True)
 
-    def _transfer(self, url, **kwargs):
+    async def _transfer(self, url, **kwargs):
         self.tokens.append(kwargs["headers"]["x-user-authorization-v2"][len("Bearer ") :])
         request = kwargs["json"]
         if self.failures:
             failure = self.failures.pop(0)
+            if failure == "timeout":
+                raise TimeoutError
+            if failure == "disconnect":
+                raise aiohttp.ServerDisconnectedError
+            if failure == "hang":
+                await asyncio.sleep(3600)
             if failure == "expired":
                 return CallbackResult(status=401, payload=TOKEN_EXPIRES)
             if failure == "blocked":

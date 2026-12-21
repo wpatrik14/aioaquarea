@@ -51,6 +51,9 @@ _LOGGER = logging.getLogger(__name__)
 # Panasonic email the user).
 LOGIN_COOLDOWN_INITIAL = 60.0
 LOGIN_COOLDOWN_MAX = 900.0
+# Upper bound for a whole login (seconds): a command can wait for one while it
+# holds its device.
+LOGIN_TIMEOUT = 60.0
 
 
 class AquareaClient:  # Renamed Client to AquareaClient
@@ -232,7 +235,8 @@ class AquareaClient:  # Renamed Client to AquareaClient
                 raise self._login_failure
 
             try:
-                await self._do_login()
+                async with asyncio.timeout(LOGIN_TIMEOUT):
+                    await self._do_login()
             except Exception as err:
                 self._login_failures += 1
                 cooldown = min(
